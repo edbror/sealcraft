@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/sealcraft-core", "crates/sealcraft-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "SealCraft: a local-first, agent-ready evidence vault with a tamper-evident custody log."
+
+[profile.release]
+lto = "thin"
+strip = true
