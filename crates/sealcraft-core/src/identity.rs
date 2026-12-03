@@ -33,6 +33,10 @@ impl PublicIdentity {
         Ok(())
     }
 
+    // age 0.13 deprecates classic X25519 recipients in favour of post-quantum
+    // ones. Vaults made so far use X25519, so it stays until a migration is
+    // designed (see README, "Known limitations").
+    #[allow(deprecated)]
     pub fn recipient(&self) -> Result<age::x25519::Recipient> {
         age::x25519::Recipient::from_str(&self.age_recipient)
             .map_err(|e| Error::Invalid(format!("invalid age recipient for '{}': {e}", self.name)))
@@ -99,6 +103,7 @@ pub struct Identity {
 }
 
 impl Identity {
+    #[allow(deprecated)] // X25519 identity; see `PublicIdentity::recipient`.
     pub fn generate(name: &str) -> Result<Self> {
         validate_name(name)?;
         let seed = random_bytes::<32>()?;

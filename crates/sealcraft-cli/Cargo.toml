@@ -12,6 +12,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env"] }
-sealcraft-core = { path = "../sealcraft-core" }
+sealcraft-core = { path = "../sealcraft-core", version = "0.0.1" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

@@ -775,6 +775,7 @@ pub fn short_id(id: &str) -> String {
     id.chars().take(12).collect()
 }
 
+#[allow(deprecated)] // X25519 recipients; see `PublicIdentity::recipient`.
 fn current_recipients(state: &Replay) -> Result<(Vec<String>, Vec<age::x25519::Recipient>)> {
     let mut ids = Vec::new();
     let mut recipients = Vec::new();
@@ -810,6 +811,7 @@ fn file_hash_if_present(path: &Path) -> Result<Option<String>> {
     }
 }
 
+#[allow(deprecated)] // X25519 recipients; see `PublicIdentity::recipient`.
 /// Encrypts `reader` to `dest` in age format and returns the SHA-256 of the
 /// ciphertext. Writes to a temporary file first, then renames.
 fn encrypt_to_file(
