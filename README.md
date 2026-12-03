@@ -137,6 +137,9 @@ separately from what people did.
 - **Crash windows.** A crash between writing an object and appending its log
   entry leaves a stray file (reported as a warning); a crash during `rekey`
   can leave an object that no longer matches the log (reported as modified).
+- **Not post-quantum.** Files are encrypted to classic X25519 age recipients.
+  age now offers post-quantum recipients; moving to them needs a migration
+  path for existing vaults and has not been designed yet.
 - Secrets are not zeroized from memory, and there is no virtual drive.
 
 ## Roadmap
@@ -156,7 +159,12 @@ separately from what people did.
 cargo test          # unit and integration tests, including tampering cases
 cargo clippy --all-targets -- -D warnings
 scripts/demo.sh
+cargo deny check    # dependency licenses, advisories and sources
 ```
+
+CI runs formatting, clippy and the tests on Linux, macOS and Windows, the demo
+script on Linux and macOS, and `cargo deny` on every push and pull request
+plus once a week.
 
 ## License
 
