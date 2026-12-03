@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "name": "fixture-v0",
+  "age_secret": "AGE-SECRET-KEY-10LWP5Z0ZCM8VZ8LZJ762JJA496KCKZ237DGL8T725XQ457H3QGKSKZM8J5",
+  "sign_secret": "7afa0d533b16a519352b036e923d9e298015af37181b952c3addd6e1c117d9aa"
+}

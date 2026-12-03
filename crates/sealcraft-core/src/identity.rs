@@ -2,16 +2,17 @@
 //! signing custody-log entries.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::str::FromStr;
 
-use age::secrecy::ExposeSecret;
+use age::secrecy::{ExposeSecret, SecretString};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::util::random_bytes;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const IDENTITY_VERSION: u32 = 1;
 
@@ -87,7 +88,11 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+/// Every age file starts with this line, so it tells an encrypted identity
+/// file apart from a plain JSON one.
+const AGE_MAGIC: &[u8] = b"age-encryption.org/v1";
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct IdentityFile {
     version: u32,
     name: String,
@@ -106,7 +111,7 @@ impl Identity {
     #[allow(deprecated)] // X25519 identity; see `PublicIdentity::recipient`.
     pub fn generate(name: &str) -> Result<Self> {
         validate_name(name)?;
-        let seed = random_bytes::<32>()?;
+        let seed = Zeroizing::new(random_bytes::<32>()?);
         Ok(Self {
             name: name.to_string(),
             age: age::x25519::Identity::generate(),
@@ -139,31 +144,18 @@ impl Identity {
         hex::encode(self.signing.sign(message).to_bytes())
     }
 
-    /// Writes the secret identity file. On Unix it is created with mode 0600.
-    /// The file is NOT passphrase-protected in this version.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    fn to_json(&self) -> Result<Zeroizing<Vec<u8>>> {
         let file = IdentityFile {
             version: IDENTITY_VERSION,
             name: self.name.clone(),
             age_secret: self.age.to_string().expose_secret().to_string(),
-            sign_secret: hex::encode(self.signing.to_bytes()),
+            sign_secret: hex::encode(Zeroizing::new(self.signing.to_bytes())),
         };
-        let bytes = serde_json::to_vec_pretty(&file)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut out = options.open(path)?;
-        out.write_all(&bytes)?;
-        out.sync_all()?;
-        Ok(())
+        Ok(Zeroizing::new(serde_json::to_vec_pretty(&file)?))
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
-        let file: IdentityFile = serde_json::from_slice(&fs::read(path)?)?;
+    fn from_json(bytes: &[u8]) -> Result<Self> {
+        let file: IdentityFile = serde_json::from_slice(bytes)?;
         if file.version != IDENTITY_VERSION {
             return Err(Error::Invalid(format!(
                 "unsupported identity file version {}",
@@ -173,15 +165,107 @@ impl Identity {
         validate_name(&file.name)?;
         let age = age::x25519::Identity::from_str(&file.age_secret)
             .map_err(|e| Error::Invalid(format!("invalid age secret key: {e}")))?;
-        let seed = hex::decode(&file.sign_secret)
-            .map_err(|_| Error::Invalid("signing secret is not valid hex".into()))?;
-        let seed: [u8; 32] = seed
-            .try_into()
-            .map_err(|_| Error::Invalid("signing secret must be 32 bytes".into()))?;
+        let seed = Zeroizing::new(
+            hex::decode(&file.sign_secret)
+                .map_err(|_| Error::Invalid("signing secret is not valid hex".into()))?,
+        );
+        let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+            seed.as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid("signing secret must be 32 bytes".into()))?,
+        );
         Ok(Self {
-            name: file.name,
+            name: file.name.clone(),
             age,
             signing: SigningKey::from_bytes(&seed),
         })
+    }
+
+    /// Creates the identity file. Fails if it exists. Mode 0600 on Unix.
+    fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(path)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        Ok(())
+    }
+
+    /// Writes the secret identity file WITHOUT passphrase protection: anyone
+    /// who can read the file can decrypt and sign as this member. Meant for
+    /// identities that must run unattended.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        Self::write_new(path, &self.to_json()?)
+    }
+
+    /// Writes the secret identity file encrypted with a passphrase (age's
+    /// scrypt mode).
+    pub fn save_encrypted(&self, path: &Path, passphrase: &str) -> Result<()> {
+        if passphrase.is_empty() {
+            return Err(Error::Invalid("the passphrase must not be empty".into()));
+        }
+        let encryptor =
+            age::Encryptor::with_user_passphrase(SecretString::from(passphrase.to_string()));
+        let mut encrypted = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut encrypted)?;
+        writer.write_all(&self.to_json()?)?;
+        writer.finish()?;
+        Self::write_new(path, &encrypted)
+    }
+
+    /// True if the identity file at `path` is passphrase-protected.
+    pub fn is_encrypted(path: &Path) -> Result<bool> {
+        let mut head = [0u8; AGE_MAGIC.len()];
+        let mut file = fs::File::open(path)?;
+        let mut filled = 0;
+        while filled < head.len() {
+            match file.read(&mut head[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        Ok(&head[..filled] == AGE_MAGIC)
+    }
+
+    /// Loads a plain identity file. Returns [`Error::PassphraseRequired`] if
+    /// the file is passphrase-protected.
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_passphrase(path, None)
+    }
+
+    /// Loads an identity file, plain or passphrase-protected. The passphrase
+    /// is ignored for a plain file.
+    pub fn load_with_passphrase(path: &Path, passphrase: Option<&str>) -> Result<Self> {
+        let bytes = Zeroizing::new(fs::read(path)?);
+        if !bytes.starts_with(AGE_MAGIC) {
+            return Self::from_json(&bytes);
+        }
+        let passphrase = passphrase.ok_or(Error::PassphraseRequired)?;
+        let decryptor = age::Decryptor::new(bytes.as_slice())
+            .map_err(|e| Error::Crypto(format!("not a valid identity file: {e}")))?;
+        if !decryptor.is_scrypt() {
+            return Err(Error::Invalid(
+                "identity file is an age file but not passphrase-encrypted".into(),
+            ));
+        }
+        let key = age::scrypt::Identity::new(SecretString::from(passphrase.to_string()));
+        let mut reader = decryptor
+            .decrypt(std::iter::once(&key as &dyn age::Identity))
+            .map_err(|e| match e {
+                age::DecryptError::ExcessiveWork { .. } => Error::Invalid(
+                    "identity file needs more key-derivation work than this machine allows".into(),
+                ),
+                _ => Error::WrongPassphrase,
+            })?;
+        let mut json = Zeroizing::new(Vec::new());
+        reader
+            .read_to_end(&mut json)
+            .map_err(|_| Error::WrongPassphrase)?;
+        Self::from_json(&json)
     }
 }

@@ -3,6 +3,7 @@
 mod mcp;
 
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,6 +14,7 @@ use sealcraft_core::util::rfc3339;
 use sealcraft_core::vault::{find_member, short_id};
 use sealcraft_core::{Identity, PublicIdentity, Vault};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +30,11 @@ struct Cli {
     /// Secret identity file (created with `sealcraft keygen`).
     #[arg(short, long, global = true, env = "SEALCRAFT_IDENTITY")]
     identity: Option<PathBuf>,
+
+    /// File holding the identity's passphrase (first line). Without it, a
+    /// passphrase-protected identity prompts on the terminal.
+    #[arg(long, global = true, value_name = "FILE")]
+    passphrase_file: Option<PathBuf>,
 
     /// Print machine-readable JSON instead of text.
     #[arg(long, global = true)]
@@ -47,6 +54,10 @@ enum Command {
         /// Where to write the secret identity file.
         #[arg(long)]
         out: PathBuf,
+        /// Store the identity unencrypted. Weaker: anyone who can read the
+        /// file can use it. For agent identities that run unattended.
+        #[arg(long)]
+        no_passphrase: bool,
     },
     /// Create a vault in --vault with your identity as the first member.
     Init,
@@ -128,11 +139,72 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_identity(path: &Option<PathBuf>) -> Result<Identity> {
-    let path = path.as_ref().ok_or_else(|| {
+/// Reads a passphrase from the first line of a file.
+fn read_passphrase_file(path: &Path) -> Result<Zeroizing<String>> {
+    let content = Zeroizing::new(
+        fs::read_to_string(path)
+            .with_context(|| format!("could not read passphrase file {}", path.display()))?,
+    );
+    let line = content.lines().next().unwrap_or("");
+    if line.is_empty() {
+        bail!("passphrase file {} is empty", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                eprintln!(
+                    "warning: passphrase file {} is readable by other users",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(Zeroizing::new(line.to_string()))
+}
+
+/// Asks for a new passphrase twice on the terminal, without echo.
+fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
+    let first = Zeroizing::new(rpassword::prompt_password(
+        "Passphrase for the new identity: ",
+    )?);
+    if first.is_empty() {
+        bail!("the passphrase must not be empty (use --no-passphrase for an unencrypted identity)");
+    }
+    let second = Zeroizing::new(rpassword::prompt_password("Repeat the passphrase: ")?);
+    if *first != *second {
+        bail!("the two passphrases do not match");
+    }
+    Ok(first)
+}
+
+const NO_TERMINAL_HINT: &str =
+    "no terminal to ask for the passphrase: pass --passphrase-file <FILE>";
+
+fn load_identity(
+    cli_identity: &Option<PathBuf>,
+    passphrase_file: &Option<PathBuf>,
+) -> Result<Identity> {
+    let path = cli_identity.as_ref().ok_or_else(|| {
         anyhow!("this command needs an identity: pass --identity or set SEALCRAFT_IDENTITY")
     })?;
-    Identity::load(path).with_context(|| format!("could not load identity {}", path.display()))
+    let context = || format!("could not load identity {}", path.display());
+    if !Identity::is_encrypted(path).with_context(context)? {
+        return Identity::load(path).with_context(context);
+    }
+    let passphrase = match passphrase_file {
+        Some(file) => read_passphrase_file(file)?,
+        None if io::stdin().is_terminal() => Zeroizing::new(rpassword::prompt_password(format!(
+            "Passphrase for {}: ",
+            path.display()
+        ))?),
+        None => bail!(
+            "{} is passphrase-protected and there is {NO_TERMINAL_HINT}",
+            path.display()
+        ),
+    };
+    Identity::load_with_passphrase(path, Some(&passphrase)).with_context(context)
 }
 
 fn public_path(secret: &Path) -> PathBuf {
@@ -154,7 +226,11 @@ fn emit(json_mode: bool, value: Value, text: impl FnOnce() -> String) {
 fn run(cli: Cli) -> Result<ExitCode> {
     let json_mode = cli.json;
     match cli.command {
-        Command::Keygen { name, out } => {
+        Command::Keygen {
+            name,
+            out,
+            no_passphrase,
+        } => {
             let public_file = public_path(&out);
             if out.exists() || public_file.exists() {
                 bail!(
@@ -163,8 +239,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     public_file.display()
                 );
             }
+            if no_passphrase && cli.passphrase_file.is_some() {
+                bail!("--no-passphrase and --passphrase-file cannot be used together");
+            }
             let identity = Identity::generate(&name)?;
-            identity.save(&out)?;
+            if no_passphrase {
+                identity.save(&out)?;
+            } else {
+                let passphrase = match &cli.passphrase_file {
+                    Some(file) => read_passphrase_file(file)?,
+                    None if io::stdin().is_terminal() => prompt_new_passphrase()?,
+                    None => {
+                        bail!("{NO_TERMINAL_HINT}, or --no-passphrase for an unencrypted identity")
+                    }
+                };
+                identity.save_encrypted(&out, &passphrase)?;
+            }
             identity.public().save(&public_file)?;
             emit(
                 json_mode,
@@ -173,20 +263,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "name": name,
                     "id": identity.id(),
                     "identity_file": out.display().to_string(),
+                    "passphrase_protected": !no_passphrase,
                     "public_file": public_file.display().to_string(),
                 }),
                 || {
                     format!(
-                        "Created identity '{name}' ({})\n  secret: {}  (keep private; not passphrase-protected)\n  public: {}  (share this to be added to a vault)",
+                        "Created identity '{name}' ({})\n  secret: {}  ({})\n  public: {}  (share this to be added to a vault)",
                         short_id(&identity.id()),
                         out.display(),
+                        if no_passphrase {
+                            "keep private; NOT passphrase-protected"
+                        } else {
+                            "passphrase-protected; there is no recovery if you forget it"
+                        },
                         public_file.display()
                     )
                 },
             );
         }
         Command::Init => {
-            let identity = load_identity(&cli.identity)?;
+            let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
             let vault = Vault::init(&cli.vault, &identity)?;
             let state = vault.replay()?;
             emit(
@@ -206,7 +302,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let vault = Vault::open(&cli.vault)?;
             match action {
                 MemberAction::Add { public_file } => {
-                    let identity = load_identity(&cli.identity)?;
+                    let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
                     let member = PublicIdentity::load(&public_file).with_context(|| {
                         format!("could not read public identity {}", public_file.display())
                     })?;
@@ -223,7 +319,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     );
                 }
                 MemberAction::Remove { member } => {
-                    let identity = load_identity(&cli.identity)?;
+                    let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
                     let target = find_member(&vault.replay()?, &member)?;
                     let entry = vault.remove_member(&identity, &member)?;
                     emit(
@@ -251,7 +347,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Seal { file, note } => {
-            let identity = load_identity(&cli.identity)?;
+            let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
             let vault = Vault::open(&cli.vault)?;
             let receipt = vault.seal(&identity, &file, note)?;
             emit(json_mode, json!({ "ok": true, "sealed": receipt }), || {
@@ -267,7 +363,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
         }
         Command::Open { object, out } => {
-            let identity = load_identity(&cli.identity)?;
+            let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
             let vault = Vault::open(&cli.vault)?;
             let receipt = vault.open_object(&identity, &object, &out)?;
             emit(json_mode, json!({ "ok": true, "opened": receipt }), || {
@@ -280,7 +376,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::List => {
             let vault = Vault::open(&cli.vault)?;
             let identity = match &cli.identity {
-                Some(_) => Some(load_identity(&cli.identity)?),
+                Some(_) => Some(load_identity(&cli.identity, &cli.passphrase_file)?),
                 None => None,
             };
             let objects = list_objects(&vault, identity.as_ref())?;
@@ -304,7 +400,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
         }
         Command::Rekey => {
-            let identity = load_identity(&cli.identity)?;
+            let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
             let vault = Vault::open(&cli.vault)?;
             let outcome = vault.rekey(&identity)?;
             emit(json_mode, json!({ "ok": true, "rekey": outcome }), || {
@@ -385,7 +481,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Report { out } => {
             let vault = Vault::open(&cli.vault)?;
             let identity = match &cli.identity {
-                Some(_) => Some(load_identity(&cli.identity)?),
+                Some(_) => Some(load_identity(&cli.identity, &cli.passphrase_file)?),
                 None => None,
             };
             let report = vault.custody_report(identity.as_ref())?;
@@ -407,7 +503,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             allow_open,
             expose_names,
         } => {
-            let identity = load_identity(&cli.identity)?;
+            // The MCP server talks JSON-RPC over stdin, so it can never
+            // prompt for a passphrase there.
+            if let Some(path) = &cli.identity {
+                if cli.passphrase_file.is_none() && Identity::is_encrypted(path).unwrap_or(false) {
+                    bail!(
+                        "{} is passphrase-protected and the MCP server cannot prompt (stdin carries the protocol): pass --passphrase-file <FILE>, or give the agent its own identity created with `keygen --no-passphrase`",
+                        path.display()
+                    );
+                }
+            }
+            let identity = load_identity(&cli.identity, &cli.passphrase_file)?;
             let vault = Vault::open(&cli.vault)?;
             mcp::serve(
                 vault,

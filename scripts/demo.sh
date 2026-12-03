@@ -10,8 +10,8 @@ cd "$WORK"
 step() { printf '\n== %s ==\n' "$1"; }
 
 step "1. Two people create identities"
-"$SEALCRAFT" keygen --name ana --out ana.json
-"$SEALCRAFT" keygen --name beto --out beto.json
+"$SEALCRAFT" keygen --no-passphrase --name ana --out ana.json
+"$SEALCRAFT" keygen --no-passphrase --name beto --out beto.json
 
 step "2. Ana creates a vault and seals a document"
 export SEALCRAFT_VAULT="$WORK/vault"
