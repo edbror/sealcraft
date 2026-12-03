@@ -36,7 +36,7 @@ vault's members, and making any later change detectable.
 ```sh
 cargo build --release          # binary at target/release/sealcraft
 
-sealcraft keygen --name ana --out ana.json     # also writes ana.pub.json
+sealcraft keygen --name ana --out ana.json     # asks for a passphrase; also writes ana.pub.json
 export SEALCRAFT_IDENTITY=ana.json SEALCRAFT_VAULT=./vault
 
 sealcraft init
@@ -46,6 +46,8 @@ sealcraft open <object-id> --out copy.pdf      # recorded in the log
 sealcraft verify
 sealcraft report --out custody.md              # Markdown chain-of-custody report
 ```
+
+Commands that use your identity ask for its passphrase on the terminal.
 
 Sharing with a second person:
 
@@ -100,11 +102,28 @@ service, an email to a third party, a public ledger). Later,
 `sealcraft verify --expect-head <hash>` proves the log still contains everything
 up to that point.
 
+## Identities and passphrases
+
+- `keygen` encrypts the identity file with a passphrase (age's scrypt mode).
+  There is no recovery if you forget it.
+- For scripts, put the passphrase on the first line of a file and pass
+  `--passphrase-file <FILE>`. SealCraft does not accept a passphrase as a
+  command-line argument or an environment variable, where other processes
+  could read it.
+- `keygen --no-passphrase` writes the identity unencrypted. This is weaker:
+  anyone who can read the file can decrypt and sign as that member. Use it
+  only for identities that must run unattended, such as an agent's.
+- Plain identity files made by v0 keep working.
+
 ## MCP server
 
 ```sh
+sealcraft keygen --no-passphrase --name agent --out agent.json
 sealcraft --vault ./vault -i agent.json mcp
 ```
+
+The server reads the protocol on stdin, so it cannot prompt. It refuses to
+start with a passphrase-protected identity unless `--passphrase-file` is given.
 
 Tools: `vault_status`, `vault_seal`, `vault_list`, `vault_verify`,
 `vault_head`, `vault_log`, `vault_report`.
@@ -121,9 +140,10 @@ separately from what people did.
 
 ## Known limitations
 
-- **Identity files are not passphrase-protected.** Anyone who can read the
-  file can decrypt and sign as that member. They are created with mode 0600 on
-  Unix.
+- **An unlocked identity is only as safe as the machine.** The passphrase
+  protects the identity file at rest. Identities made with `--no-passphrase`,
+  and passphrase files, are protected only by file permissions (mode 0600 on
+  Unix for identity files).
 - **Removing a member is not retroactive.** They keep the ability to decrypt
   anything that was encrypted to them, including old copies in sync history
   or backups. `rekey` only changes the files going forward.
@@ -140,11 +160,13 @@ separately from what people did.
 - **Not post-quantum.** Files are encrypted to classic X25519 age recipients.
   age now offers post-quantum recipients; moving to them needs a migration
   path for existing vaults and has not been designed yet.
-- Secrets are not zeroized from memory, and there is no virtual drive.
+- Secret keys are wiped from memory on a best-effort basis only; copies made
+  inside the cryptography libraries are outside SealCraft's control.
+- There is no virtual drive.
 
 ## Roadmap
 
-1. Passphrase-protected identities and hardware keys.
+1. Hardware keys for identities.
 2. Trusted timestamp anchoring of the log head (RFC 3161; in Mexico,
    NOM-151-SCFI-2016 constancias through a certified provider).
 3. Roles and member-change approval.
